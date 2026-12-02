@@ -84,20 +84,36 @@ class JobDispatcher:
             logger.error("dispatcher_invalid_job_uuid", job_id=job_id_str)
             return
 
-        # Fetch job metadata from PostgreSQL
-        async with get_session_context() as session:
-            job = await session.get(Job, job_uuid)
-            if not job:
-                logger.warning("dispatcher_job_not_found_in_pg", job_id=job_id_str)
-                return
-            if job.status not in ["QUEUED", "RETRYING", "RUNNING"]:
-                logger.info("dispatcher_job_already_processed", job_id=job_id_str, status=job.status)
-                return
+        # Fetch job metadata from PostgreSQL (wait briefly if gateway batch insert is in flight)
+        task_type = ""
+        payload_json = "{}"
+        attempt = 1
+        max_retries = 3
+        found = False
+        for wait_idx in range(6):
+            async with get_session_context() as session:
+                job = await session.get(Job, job_uuid)
+                if job:
+                    if job.status not in ["QUEUED", "RETRYING", "RUNNING"]:
+                        logger.info("dispatcher_job_already_processed", job_id=job_id_str, status=job.status)
+                        return
+                    task_type = job.task_type
+                    payload_json = json.dumps(job.payload)
+                    attempt = job.attempt + 1
+                    max_retries = job.max_retries
+                    found = True
+                    break
+            if wait_idx < 5 and await self.redis.exists(f"job:meta:{job_id_str}"):
+                await asyncio.sleep(0.05)
+            else:
+                break
 
-            task_type = job.task_type
-            payload_json = json.dumps(job.payload)
-            attempt = job.attempt + 1
-            max_retries = job.max_retries
+        if not found:
+            if await self.redis.exists(f"job:meta:{job_id_str}"):
+                await self.redis.zadd("queue:ready", {job_id_str: score})
+                return
+            logger.warning("dispatcher_job_not_found_in_pg", job_id=job_id_str)
+            return
 
         # Select worker via Consistent Hashing
         target_worker_id = self.ring.get_node(job_id_str)

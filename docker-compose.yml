@@ -3,6 +3,7 @@ services:
     image: postgres:16-alpine
     container_name: taskqueue-postgres
     restart: always
+    command: ["postgres", "-c", "max_connections=300"]
     environment:
       POSTGRES_USER: ${POSTGRES_USER:-taskqueue}
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-changeme_local_dev_only}
@@ -39,11 +40,10 @@ services:
       dockerfile: Dockerfile
     container_name: taskqueue-gateway
     restart: on-failure
-    command: uvicorn services.gateway.main:app --host 0.0.0.0 --port 8000
-    ports:
-      - "${GATEWAY_PORT:-8000}:8000"
+    network_mode: host
+    command: uvicorn services.gateway.main:app --host 0.0.0.0 --port 8000 --workers 12 --backlog 2048 --loop uvloop --http httptools --no-access-log
     healthcheck:
-      test: ["CMD-SHELL", "curl -f http://localhost:8000/health || exit 1"]
+      test: ["CMD-SHELL", "curl -f http://127.0.0.1:8000/health || exit 1"]
       interval: 5s
       timeout: 3s
       retries: 5
@@ -55,10 +55,10 @@ services:
     env_file:
       - .env
     environment:
-      - POSTGRES_HOST=postgres
-      - REDIS_HOST=redis
-      - DATABASE_URL=postgresql+asyncpg://${POSTGRES_USER:-taskqueue}:${POSTGRES_PASSWORD:-changeme_local_dev_only}@postgres:5432/${POSTGRES_DB:-taskqueue_db}
-      - REDIS_URL=redis://redis:6379/0
+      - POSTGRES_HOST=127.0.0.1
+      - REDIS_HOST=127.0.0.1
+      - DATABASE_URL=postgresql+asyncpg://${POSTGRES_USER:-taskqueue}:${POSTGRES_PASSWORD:-changeme_local_dev_only}@127.0.0.1:${POSTGRES_PORT:-5432}/${POSTGRES_DB:-taskqueue_db}
+      - REDIS_URL=redis://127.0.0.1:${REDIS_PORT:-6379}/0
 
   dispatcher:
     image: taskqueue:latest

@@ -1,14 +1,18 @@
+from datetime import datetime, timezone
 import time
 import uuid
-from typing import Any, Optional
+from typing import Optional
 from fastapi import APIRouter, Depends, HTTPException, Header, Request, Response, status
-from sqlalchemy import select
+from fastapi.responses import ORJSONResponse
+import orjson
+from redis.exceptions import ConnectionError as RedisConnectionError, RedisError
 from sqlalchemy.ext.asyncio import AsyncSession
 import structlog
-from services.common.config import settings
 from services.common.db import check_db_health, get_async_session
 from services.common.models import Job
 from services.common.redis_client import check_redis_health, get_redis_client
+from services.gateway.job_persister import job_persister
+from services.gateway.rate_limiter import rate_limiter
 from services.gateway.schemas import (
     HealthResponse,
     JobDetailResponse,
@@ -16,6 +20,9 @@ from services.gateway.schemas import (
     JobSubmitResponse,
     MetricsResponse,
 )
+
+IDEMPOTENCY_TTL_SEC = 86400
+JOB_META_TTL_SEC = 3600
 
 logger = structlog.get_logger("gateway_routes")
 router = APIRouter()
@@ -38,60 +45,115 @@ async def submit_job(
     request: Request,
     response: Response,
     body: JobSubmitRequest,
-    db: AsyncSession = Depends(get_async_session),
     x_api_key: Optional[str] = Header(None, alias="X-API-Key"),
 ):
     client_id = x_api_key or (request.client.host if request.client else "unknown")
-    req_id = getattr(request.state, "request_id", f"req_{uuid.uuid4().hex[:8]}")
-
-    # Check for existing idempotency key
-    if body.idempotency_key:
-        stmt = select(Job).where(Job.idempotency_key == body.idempotency_key)
-        result = await db.execute(stmt)
-        existing_job = result.scalars().first()
-        if existing_job:
-            logger.info(
-                "job_submission_idempotent_hit",
-                job_id=str(existing_job.id),
-                idempotency_key=body.idempotency_key,
-                client_id=client_id,
-            )
-            response.status_code = status.HTTP_200_OK
-            return JobSubmitResponse(
-                job_id=str(existing_job.id),
-                status=existing_job.status,
-                priority=existing_job.priority,
-                created_at=existing_job.created_at,
-            )
-
-    # Generate new job ID
+    request_id = getattr(request.state, "request_id", f"req_{uuid.uuid4().hex[:8]}")
     job_id = uuid.uuid4()
-    new_job = Job(
-        id=job_id,
-        idempotency_key=body.idempotency_key,
-        client_id=client_id,
-        task_type=body.task_type,
-        payload=body.payload,
-        priority=body.priority,
-        status="QUEUED",
-        attempt=0,
-        max_retries=body.max_retries,
-    )
-    db.add(new_job)
-    await db.flush()
+    job_id_str = str(job_id)
+    created_at = datetime.now(timezone.utc)
+    created_at_iso = created_at.isoformat()
+
+    idem_payload = ""
+    if body.idempotency_key:
+        idem_payload = orjson.dumps(
+            {
+                "job_id": job_id_str,
+                "status": "QUEUED",
+                "priority": body.priority,
+                "created_at": created_at_iso,
+            }
+        ).decode("utf-8")
+
+    job_record = {
+        "id": job_id_str,
+        "idempotency_key": body.idempotency_key,
+        "client_id": client_id,
+        "task_type": body.task_type,
+        "payload": body.payload,
+        "priority": body.priority,
+        "status": "QUEUED",
+        "attempt": 0,
+        "max_retries": body.max_retries,
+        "created_at": created_at_iso,
+    }
+    meta_json = orjson.dumps(job_record).decode("utf-8")
 
     # Redis priority queue score: (-priority * 1e12) + timestamp_ms
     timestamp_ms = int(time.time() * 1000)
     score = float((-body.priority * 1_000_000_000_000) + timestamp_ms)
 
-    redis = get_redis_client()
-    # Atomic push to ready queue
-    await redis.zadd("queue:ready", {str(job_id): score})
-    await redis.incr("metrics:jobs_submitted")
+    try:
+        ingest = await rate_limiter.ingest_job(
+            client_id=client_id,
+            job_id=job_id_str,
+            job_meta_json=meta_json,
+            job_meta_ttl_sec=JOB_META_TTL_SEC,
+            queue_score=score,
+            idempotency_key=body.idempotency_key,
+            idem_payload=idem_payload,
+            idem_ttl_sec=IDEMPOTENCY_TTL_SEC,
+        )
+    except (RedisConnectionError, RedisError) as e:
+        logger.error("rate_limit_backend_failed", client_id=client_id, error=str(e))
+        return ORJSONResponse(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            content={
+                "error": {
+                    "code": "SERVICE_UNAVAILABLE",
+                    "message": "Rate limiter storage service unavailable",
+                    "request_id": request_id,
+                }
+            },
+            headers={"X-Request-ID": request_id},
+        )
+
+    rl = ingest.rate_limit
+    if ingest.status_flag == 0:
+        return ORJSONResponse(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            content={
+                "error": {
+                    "code": "RATE_LIMIT_EXCEEDED",
+                    "message": f"Token bucket exhausted. Retry after {rl.retry_after} seconds.",
+                    "request_id": request_id,
+                }
+            },
+            headers={
+                "X-RateLimit-Limit": str(rl.limit),
+                "X-RateLimit-Remaining": str(rl.remaining),
+                "X-RateLimit-Reset": str(rl.reset),
+                "Retry-After": str(rl.retry_after),
+                "X-Request-ID": request_id,
+            },
+        )
+
+    response.headers["X-RateLimit-Limit"] = str(rl.limit)
+    response.headers["X-RateLimit-Remaining"] = str(rl.remaining)
+    response.headers["X-RateLimit-Reset"] = str(rl.reset)
+
+    if ingest.status_flag == 2 and ingest.existing_idem_json:
+        existing_data = orjson.loads(ingest.existing_idem_json)
+        logger.info(
+            "job_submission_idempotent_hit",
+            job_id=existing_data["job_id"],
+            idempotency_key=body.idempotency_key,
+            client_id=client_id,
+        )
+        response.status_code = status.HTTP_200_OK
+        return JobSubmitResponse(
+            job_id=existing_data["job_id"],
+            status=existing_data["status"],
+            priority=existing_data["priority"],
+            created_at=datetime.fromisoformat(existing_data["created_at"]),
+        )
+
+    # Persist to PostgreSQL asynchronously in batched background writes
+    job_persister.enqueue(job_record)
 
     logger.info(
         "job_queued",
-        job_id=str(job_id),
+        job_id=job_id_str,
         task_type=body.task_type,
         priority=body.priority,
         client_id=client_id,
@@ -99,10 +161,10 @@ async def submit_job(
 
     response.status_code = status.HTTP_202_ACCEPTED
     return JobSubmitResponse(
-        job_id=str(job_id),
+        job_id=job_id_str,
         status="QUEUED",
         priority=body.priority,
-        created_at=new_job.created_at,
+        created_at=created_at,
     )
 
 
@@ -131,6 +193,28 @@ async def get_job(
 
     job = await db.get(Job, job_uuid)
     if not job:
+        redis = get_redis_client()
+        meta_raw = await redis.get(f"job:meta:{job_id}")
+        if meta_raw:
+            meta = orjson.loads(meta_raw)
+            ts = datetime.fromisoformat(meta["created_at"])
+            return JobDetailResponse(
+                id=meta["id"],
+                idempotency_key=meta.get("idempotency_key"),
+                client_id=meta["client_id"],
+                task_type=meta["task_type"],
+                payload=meta["payload"],
+                priority=meta["priority"],
+                status=meta.get("status", "QUEUED"),
+                attempt=meta.get("attempt", 0),
+                max_retries=meta["max_retries"],
+                assigned_worker=None,
+                result=None,
+                last_error=None,
+                created_at=ts,
+                updated_at=ts,
+                completed_at=None,
+            )
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail=f"Job {job_id} not found",

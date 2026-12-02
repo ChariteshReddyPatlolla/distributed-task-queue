@@ -208,3 +208,61 @@ tests/unit/test_worker_handlers.py::test_unknown_task_type PASSED        [100%]
 | **Failover Recovery** | Recovery `< 15.0s` upon worker death | **8.76s** (`docker kill` recovery) | **PASSED** |
 | **Locust Load Test** | 20-50 users, stateful lifecycle | **2,938 reqs**, median 52ms, 0 app errors | **PASSED** |
 | **Full Test Coverage** | Unit, Integration, Failover | **38 passed, 0 failed** in 17.71s | **PASSED** |
+
+---
+
+## 7. Multi-Phase Optimization & High-Concurrency Benchmark Comparison
+
+All three optimization phases were benchmarked against `POST /v1/jobs` on the local Windows 11 / WSL 2 Docker Compose cluster (`postgres:16-alpine`, `redis:7-alpine`, `gateway`, `dispatcher`, `3 × worker`):
+
+1. **Phase 1 — Baseline**: Single Uvicorn worker, default Redis pool (`max_connections=100` in `redis-py`), SQLAlchemy `pool_size=20 / max_overflow=10`, synchronous PostgreSQL writes on `POST /v1/jobs`.
+2. **Phase 2 — Pool & Worker Tuning**: 4 Uvicorn workers (`--workers 4 --backlog 2048`), Redis `max_connections=250`, SQLAlchemy `pool_size=40 / max_overflow=20`, PostgreSQL `max_connections=300`, synchronous PostgreSQL writes.
+3. **Phase 3 — Async Persistence + `orjson`/`uvloop`/`httptools` + Native `wrk`**: `ORJSONResponse`, `--loop uvloop --http httptools --no-access-log`, Redis `SET NX EX` idempotency, offloaded batched PostgreSQL persistence (`AsyncJobPersister`, 100 rows / 20 ms), 4-worker Locust, plus pure-2xx native `wrk` (`benchmarks/wrk_post_2xx.lua` with `X-API-Key: wrk-bench-key` and `{"task_type": "sleep", "payload": {"duration_sec": 0.01}}`).
+
+### A. Stepped Locust Comparison Across All Three Phases (`locustfile.py`, 30s per stage)
+
+| Concurrency | Phase | Peak RPS | Avg RPS | Overall p95 / p99 | `2xx` p95 / p99 | 5xx Rate | Conn Errs |
+|---:|---|---:|---:|---:|---:|---:|---:|
+| **50 users** | Phase 1: Baseline | 187.8 | 119.38 | 570 ms / 2,400 ms | 660 ms / 2,500 ms | 0.00% | 0.00% |
+| **50 users** | Phase 2: Pool + 4 Workers | 234.9 | 192.71 | 170 ms / 480 ms | 340 ms / 550 ms | 0.00% | 0.00% |
+| **50 users** | Phase 3: Async + `orjson`/`uvloop` | 234.4 | **221.75** | **21 ms / 69 ms** | **35 ms / 110 ms** | **0.00%** | **0.00%** |
+| **200 users** | Phase 1: Baseline | 352.8 | 252.17 | 2,800 ms / 6,000 ms | 4,600 ms / 7,400 ms | 0.27% (19) | 0.00% |
+| **200 users** | Phase 2: Pool + 4 Workers | **862.3** | 619.97 | 250 ms / 830 ms | 1,300 ms / 1,800 ms | 0.00% | 0.00% |
+| **200 users** | Phase 3: Async + `orjson`/`uvloop` | 812.4 | **701.85** | **160 ms / 490 ms** | **1,100 ms / 1,700 ms** | **0.00%** | **0.00%** |
+| **500 users** | Phase 1: Baseline | 206.8 | 152.64 | 11,000 ms / 16,000 ms | 9,700 ms / 13,000 ms | 8.72% (377) | 2.22% (96) |
+| **500 users** | Phase 2: Pool + 4 Workers | **625.0** | **487.12** | **880 ms** / 8,000 ms | 3,000 ms / 15,000 ms | 0.00% | 0.00% |
+| **500 users** | Phase 3: Async + `orjson`/`uvloop` | 588.2 | 364.36 | 1,300 ms / **5,100 ms** | 3,000 ms / **5,700 ms** | **0.00%** | **0.00%** |
+| **1000 users** | Phase 1: Baseline | 326.8 | 177.32 | 18,000 ms / 19,000 ms | 12,000 ms / 14,000 ms | 20.48% (1,084) | 10.90% (577) |
+| **1000 users** | Phase 2: Pool + 4 Workers | 614.2 | 518.18 | **1,100 ms** / 14,000 ms | 9,000 ms / 24,000 ms | 0.00% | 0.00% |
+| **1000 users** | Phase 3: Async + `orjson`/`uvloop` | **964.4** | **649.81** | 1,500 ms / **8,400 ms** | **4,900 ms / 9,400 ms** | **0.00%** | **0.00%** |
+
+### B. Native `wrk` Pure-2xx Ingestion Benchmark (`benchmarks/wrk_post_2xx.lua`)
+
+| Phase & Command | Total Reqs (30s) | Pure 2xx RPS | Latency (p50 / p90 / p99) | Non-2xx (429 / 5xx) | Socket Errors |
+|---|---:|---:|---|---:|---|
+| **Phase 1 Baseline** (`benchmarks/post_job.lua`, `-t4 -c100 -d30s`) | 4,212 | 140.05 | 345.30 ms / 1.28 s / 1.86 s | N/A | 233 timeouts (5.53%) |
+| **Phase 3 Optimized** (`wrk_post_2xx.lua`, `-t4 -c200 -d30s`) | 17,608 | **585.09** | **316.44 ms / 468.37 ms / 662.87 ms** | 0 (0 / 0) | **0** |
+| **Phase 3 Optimized** (`wrk_post_2xx.lua`, `-t4 -c500 -d30s`) | 21,995 | **730.82** | **650.62 ms / 876.27 ms / 1.07 s** | 0 (0 / 0) | 115 timeouts (0.52%) |
+
+* **Redis & PostgreSQL Integrity Check (Phase 3 `wrk`)**:
+  * `-c200` run: `metrics:jobs_submitted` `31,438 → 49,218` (`+17,780`), PostgreSQL `jobs` table `31,533 → 49,313` (`+17,780`, 1:1 parity).
+  * `-c500` run (+5s drain): `metrics:jobs_submitted` `49,218 → 71,617` (`+22,399`), PostgreSQL `jobs` table `49,313 → 71,712` (`+22,399`, 1:1 parity), `metrics:jobs_completed = 29,658`, `queue:ready = 29,419` (actively draining), `queue:dlq = 0`, `workers:active = 3`.
+
+---
+
+## 8. Phase 4: Single-Round-Trip Lua Ingestion + Host Networking (`nproc=12`)
+
+Combined the token-bucket rate-limit check, `idempotency_key` `SET NX EX` check, and job enqueue (`job:meta:{id}`, `queue:ready`, `metrics:jobs_submitted`) into a single atomic Redis Lua script (`scripts/ingest_job.lua`) executed via `EVALSHA`, switched `gateway` to `network_mode: host`, and scaled Uvicorn to `--workers 12` (matching WSL `nproc`). Measured pure gateway ingestion ceiling with `dispatcher` and `worker` paused using `benchmarks/wrk_post_2xx.lua`:
+
+| Phase & Command | Total Reqs (30s) | Pure 2xx RPS | Latency (p50 / p90 / p99) | Non-2xx (429 / 5xx) | Socket Errors |
+|---|---:|---:|---|---:|---|
+| **Phase 1 Baseline** (`post_job.lua`, `-t4 -c100`) | 4,212 | 140.05 | 345.30 ms / 1.28 s / 1.86 s | N/A | 233 timeouts (5.53%) |
+| **Phase 3 Optimized** (`wrk_post_2xx.lua`, `-t4 -c200`) | 17,608 | 585.09 | 316.44 ms / 468.37 ms / 662.87 ms | 0 (0 / 0) | 0 |
+| **Phase 3 Optimized** (`wrk_post_2xx.lua`, `-t4 -c500`) | 21,995 | 730.82 | 650.62 ms / 876.27 ms / 1.07 s | 0 (0 / 0) | 115 timeouts (0.52%) |
+| **Phase 4 Lua + Host + 12 Workers** (`-t4 -c200`, paused) | 52,704 | **1,752.01** | **102.50 ms / 200.32 ms / 320.85 ms** | **0** (0 / 0) | **0** |
+| **Phase 4 Lua + Host + 12 Workers** (`-t4 -c500`, paused) | 53,862 | **1,789.37** | **253.79 ms / 420.17 ms / 651.15 ms** | **0** (0 / 0) | **0** |
+
+* **Redis & PostgreSQL Integrity (Phase 4 `wrk`)**:
+  * `-c200` (paused): `metrics:jobs_submitted` `71,618 → 124,520` (`+52,902`), `queue:ready` `0 → 52,902`, PostgreSQL `jobs` table `71,713 → 124,615` (`+52,902`, exact 1:1 parity).
+  * `-c500` (paused): `metrics:jobs_submitted` `124,520 → 178,880` (`+54,360`), `queue:ready` `52,902 → 107,262`, PostgreSQL `jobs` table `124,615 → 178,975` (`+54,360`, exact 1:1 parity).
+  * **Post-unpause drain check**: After unpausing `dispatcher` and `worker` (`workers:active = 3`), `queue:ready` drained cleanly (`107,262 → 100,544` in ~35s; `metrics:jobs_completed` `59,185 → 65,885`) with `queue:delayed = 0` and `queue:dlq = 0`.
